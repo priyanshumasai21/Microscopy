@@ -241,7 +241,8 @@ def generate_synthetic_sample(n_pixels: int = 128, seed: int = 0, n_defects: int
     boundary = ndimage.binary_dilation(domains) ^ ndimage.binary_erosion(domains)
     height += 0.3 * domains  # small domain-dependent height contrast
 
-    # Particles (soft, sticky contaminants on the surface).
+    # Particles: stiff, weakly adhering oxide nanoparticles. They look like defects
+    # in topography but not in force spectroscopy, which tests the learner.
     particle_mask = np.zeros((n, n), dtype=float)
     for _ in range(n_particles):
         r0, c0 = rng.uniform(0.1 * n, 0.9 * n, size=2)
@@ -269,8 +270,8 @@ def generate_synthetic_sample(n_pixels: int = 128, seed: int = 0, n_defects: int
 
     # Property maps.
     modulus = np.where(domains, 5.0, 2.0)
-    modulus = modulus * (1 - 0.6 * particle_mask) * (1 - 0.75 * defect_field)
-    adhesion = np.where(domains, 1.5, 3.0) + 4.0 * particle_mask + 5.0 * defect_field
+    modulus = modulus * (1 + 3.0 * particle_mask) * (1 - 0.75 * defect_field)
+    adhesion = np.where(domains, 1.5, 3.0) * (1 - 0.5 * particle_mask) + 5.0 * defect_field
     d33 = np.where(domains, 8.0, -8.0) * (1 - 0.6 * defect_field)
     coercive = 3.0 * (1 - 0.3 * boundary.astype(float)) * (1 - 0.5 * defect_field)
     phase = np.where(domains, 60.0, 40.0) + 35.0 * particle_mask - 10.0 * defect_field
@@ -547,7 +548,12 @@ class AFMSimulatorEnv:
             if f.kind is FaultType.THERMAL_DRIFT:
                 rate = np.array([f.params.get("vx_px", 0.15), f.params.get("vy_px", 0.05),
                                  f.params.get("vz_nm", 0.05)]) * f.magnitude
-                self._drift_offset += rate * (0.1 if p.drift_correction else 1.0)
+                if p.drift_correction:
+                    # Feature tracking re-registers every line: a bounded residual of
+                    # one line's worth of drift x 10%, not an accumulating offset.
+                    self._drift_offset = rate * 0.1
+                else:
+                    self._drift_offset += rate
         dx, dy, dz = self._drift_offset
 
         cols = np.arange(n_c, dtype=float)

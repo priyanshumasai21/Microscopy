@@ -5,3 +5,4 @@ third_party/
 outputs/
 *.egg-info/
 .venv/
+models/
