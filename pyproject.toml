@@ -1,0 +1,12 @@
+[project]
+name = "agentic-afm"
+version = "0.1.0"
+description = "Autonomous agentic AFM: real-time artifact catcher, safety-gated closed-loop control and cross-correlative spectroscopy"
+requires-python = ">=3.11"
+
+[tool.setuptools]
+packages = ["agentic_afm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
