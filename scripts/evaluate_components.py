@@ -40,18 +40,27 @@ from agentic_afm.simulator_env import AFMSimulatorEnv  # noqa: E402
 
 
 def eval_detectors(n_train: int, n_test: int, backends: list[str]) -> dict:
-    test = [simulate_labeled_frame(5000 + i) for i in range(n_test)]
-    out = {"threshold_baseline": evaluate_detector(ThresholdDetector(), test)}
-    x, s, y, _ = frames_to_arrays(test)
+    """Two held-out test sets: faults at nominal settings (the demo case) and faults with
+    scan parameters drawn from the whole safety envelope (what an agent reaches after remedies)."""
+    sets = {"nominal": [simulate_labeled_frame(5000 + i, randomize_params=False) for i in range(n_test)],
+            "wide": [simulate_labeled_frame(8000 + i) for i in range(n_test)]}
+    dets: dict[str, object] = {"threshold_baseline": ThresholdDetector()}
+    train_time = {}
     for backend in backends:
         t = time.time()
-        det = train_detector(n_frames=n_train, backend=backend)
-        out[backend] = evaluate_detector(det, test)
-        out[backend]["train_time_s"] = round(time.time() - t, 1)
-        probs, _ = det.predict(x, s)
-        pred = probs.argmax(1)
-        out[backend]["per_class_recall"] = {
-            c: float(np.mean(pred[y == k] == k)) for k, c in enumerate(CLASSES) if np.any(y == k)}
+        dets[backend] = train_detector(n_frames=n_train, backend=backend)
+        train_time[backend] = round(time.time() - t, 1)
+    out: dict[str, dict] = {}
+    for set_name, frames in sets.items():
+        x, s, y, _ = frames_to_arrays(frames)
+        for name, det in dets.items():
+            m = evaluate_detector(det, frames)
+            if name in train_time:
+                m["train_time_s"] = train_time[name]
+                pred = det.predict(x, s)[0].argmax(1)
+                m["per_class_recall"] = {c: float(np.mean(pred[y == k] == k))
+                                         for k, c in enumerate(CLASSES) if np.any(y == k)}
+            out[f"{name}@{set_name}"] = m
     return out
 
 
@@ -81,7 +90,7 @@ def main() -> None:
     ap.add_argument("--quick", action="store_true", help="smaller run for a smoke test")
     ap.add_argument("--out", default="outputs/component_eval.json")
     args = ap.parse_args()
-    n_train, n_test, n_samples = (30, 10, 3) if args.quick else (100, 40, 8)
+    n_train, n_test, n_samples = (30, 10, 3) if args.quick else (400, 30, 8)
     try:
         import torch  # noqa: F401
         backends = ["gbm", "cnn"]
@@ -94,9 +103,9 @@ def main() -> None:
     Path(args.out).write_text(json.dumps(results, indent=2))
 
     print("Artifact detector (held-out frames)")
-    print(f"{'model':<20}{'precision':>10}{'recall':>8}{'F1':>7}{'FPR':>7}{'typing':>8}{'latency':>9}")
+    print(f"{'model@test set':<28}{'precision':>10}{'recall':>8}{'F1':>7}{'FPR':>7}{'typing':>8}{'latency':>9}")
     for name, m in results["detector"].items():
-        print(f"{name:<20}{m['precision']:>10.3f}{m['recall']:>8.3f}{m['f1']:>7.3f}"
+        print(f"{name:<28}{m['precision']:>10.3f}{m['recall']:>8.3f}{m['f1']:>7.3f}"
               f"{m['false_positive_rate']:>7.3f}{m['event_type_accuracy']:>8.2f}"
               f"{m['mean_latency_lines']:>9.2f}")
     print("\nSpectroscopy targeting (budget 30 points; early-stop variant up to 60)")

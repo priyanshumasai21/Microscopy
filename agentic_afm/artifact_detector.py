@@ -181,12 +181,21 @@ FAULT_RANGES: dict[FaultType, tuple[float, float]] = {
 def line_corruption_nm(line: ScanLine, clean: ScanLine) -> float:
     """How much worse a line is than its fault-free twin (nm).
 
-    Shape error (RMSE after offset removal) plus half the extra line offset,
+    The larger of the shape error (RMSE after offset removal) and half the
+    peak error (99th percentile of |deviation|, which catches overshoots
+    concentrated near edges, e.g. ringing), plus half the extra line offset,
     so Z-drift ramps and full-line streaks count even though they are flat.
     """
-    off_f = np.median(line.trace["height"] - line.ground_truth["height"])
-    off_c = np.median(clean.trace["height"] - clean.ground_truth["height"])
-    return max(line.height_rmse_nm - clean.height_rmse_nm, 0.0) + 0.5 * abs(off_f - off_c)
+    def dev(l: ScanLine) -> tuple[float, np.ndarray]:
+        d = l.trace["height"] - l.ground_truth["height"]
+        off = float(np.median(d))
+        return off, np.abs(d - off)
+
+    off_f, dev_f = dev(line)
+    off_c, dev_c = dev(clean)
+    rmse_excess = max(line.height_rmse_nm - clean.height_rmse_nm, 0.0)
+    peak_excess = max(float(np.percentile(dev_f, 99) - np.percentile(dev_c, 99)), 0.0)
+    return max(rmse_excess, 0.5 * peak_excess) + 0.5 * abs(off_f - off_c)
 
 
 @dataclass
@@ -214,10 +223,16 @@ def simulate_labeled_frame(seed: int, n_pixels: int = 96, fault: FaultType | str
     if params is None:
         params = ScanParams()
         if randomize_params:
-            params = ScanParams(scan_rate_hz=float(rng.uniform(0.5, 2.0)),
-                                setpoint_ratio=float(rng.uniform(0.6, 0.78)),
-                                p_gain=float(rng.uniform(0.8, 1.2)),
-                                i_gain=float(rng.uniform(0.8, 1.2)))
+            # Cover the whole safety envelope: a remedy moves the instrument away from
+            # nominal settings (e.g. low gains after ringing), and the detector must not
+            # mistake the new, clean regime for an artifact.
+            p_gain, i_gain = np.exp(rng.uniform(np.log(0.15), np.log(1.6), size=2))
+            if p_gain * i_gain > 2.5:
+                scale = np.sqrt(2.5 / (p_gain * i_gain))
+                p_gain, i_gain = p_gain * scale, i_gain * scale
+            params = ScanParams(scan_rate_hz=float(np.exp(rng.uniform(np.log(0.3), np.log(3.5)))),
+                                setpoint_ratio=float(rng.uniform(0.38, 0.85)),
+                                p_gain=float(p_gain), i_gain=float(i_gain))
     if fault == "random":
         fault = None if rng.random() < 0.2 else list(FaultType)[int(rng.integers(0, 4))]
     ftype = FaultType.parse(fault) if fault is not None else None
@@ -227,7 +242,14 @@ def simulate_labeled_frame(seed: int, n_pixels: int = 96, fault: FaultType | str
     spec = None
     if ftype is not None:
         lo, hi = FAULT_RANGES[ftype]
-        mag = float(magnitude if magnitude is not None else rng.uniform(lo, hi))
+        if magnitude is not None:
+            mag = float(magnitude)
+        elif ftype is FaultType.PID_RINGING:
+            # Ringing depends on the *effective* loop gain P*I*magnitude: sample that, so the
+            # fault actually rings whatever the (randomised) base gains are.
+            mag = float(rng.uniform(2.5, 10.0) / (params.p_gain * params.i_gain))
+        else:
+            mag = float(rng.uniform(lo, hi))
         start = int(start_line if start_line is not None
                     else rng.integers(n_pixels // 8, n_pixels // 2))
         if duration_lines is None and ftype is FaultType.TIP_CONTAMINATION:
@@ -639,7 +661,7 @@ class ThresholdDetector:
 # --------------------------------------------------------------------------- #
 # Training / evaluation helpers
 # --------------------------------------------------------------------------- #
-def train_detector(n_frames: int = 100, n_pixels: int = 96, backend: str = "gbm", seed: int = 0,
+def train_detector(n_frames: int = 400, n_pixels: int = 96, backend: str = "gbm", seed: int = 0,
                    epochs: int = 25) -> ArtifactDetector:
     """Train on simulator frames (seeds ``seed .. seed+n_frames-1``)."""
     frames = [simulate_labeled_frame(seed + i, n_pixels=n_pixels) for i in range(n_frames)]

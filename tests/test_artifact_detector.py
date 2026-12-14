@@ -26,9 +26,10 @@ N = 64
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
-@pytest.fixture(scope="module")
-def detector() -> ArtifactDetector:
-    return train_detector(n_frames=40, n_pixels=N, seed=0)
+@pytest.fixture
+def detector(shared_detector):
+    shared_detector.reset()
+    return shared_detector
 
 
 @pytest.fixture(scope="module")

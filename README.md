@@ -17,7 +17,10 @@ agentic_afm/
   simulator_env.py       # [done] AFM digital twin: line streaming, fault injection, point spectroscopy
   artifact_detector.py   # [done] online row-by-row artifact detector (type, confidence, rows, severity)
   active_learner.py      # [done] feature-informed GP sampler for spectroscopy points and zoom regions
-  afm_mcp_server.py      # [next] MCP tools + tip-protection safety layer + autonomous lab notebook
+  afm_mcp_server.py      # [done] MCP server: AFMController + 14 safety-gated tools
+  safety.py              # [done] tip-protection layer (clamp / reject with physics explanations)
+  literature.py          # [done] curated AFM troubleshooting knowledge + Valency MCP client
+  lab_notebook.py        # [done] experiment_log.md + metrics.json, written live
   benchmark.py           # [next] 3-way ablation (naive raster / threshold / agentic) + sidpy HDF5 export
 app.py                   # [next] Streamlit judge dashboard
 tests/                   # pytest suite
@@ -26,13 +29,16 @@ scripts/
   render_fault_gallery.py
   evaluate_components.py # held-out metrics for the detector and the active learner
 docs/
+  HACKATHON.md           # event links, target prizes, submission checklist
+  MCP_SETUP.md           # connecting Claude + Valency, tool list, safety envelope
+.mcp.json                # registers the AFM server in Claude Code
 ```
 
 ## Quick start
 
 ```bash
 pip install -r requirements.txt
-python -m pytest                      # 74 tests, ~30 s
+python -m pytest                      # 111 tests, ~1 min
 python scripts/render_fault_gallery.py
 python scripts/evaluate_components.py # held-out metrics (~2 min)
 ```
@@ -93,11 +99,12 @@ and trace/retrace mismatch. A classifier outputs one of `none` or the four fault
 severity, and an event tracker with hysteresis turns that into `artifact_type`, `confidence`,
 `corrupted_row_indices` and `severity_score`.
 
-* **Backends:** `gbm` (scikit-learn gradient boosting, default, trains in ~15 s on CPU) or
+* **Backends:** `gbm` (scikit-learn gradient boosting, default, trains in ~1 min on CPU, cached) or
   `cnn` (PyTorch 1-D CNN over the signals, fused with the features).
 * **Labels from a clean twin:** every training frame is re-simulated with identical
   parameters and noise but no fault. A line counts as corrupted only if the fault measurably
-  degraded it (more than 0.06 nm over its twin), so harmless "active" faults are not labelled.
+  degraded it (RMSE or peak error more than 0.06 nm over its twin), so harmless "active" faults
+  are not labelled.
 * **Baseline:** `ThresholdDetector` (self-calibrated error-RMS / mismatch / step thresholds,
   no typing) has the same API, for the ablation.
 
@@ -134,16 +141,53 @@ learner = SpectroscopyActiveLearner(env.image("height"), env.image("phase"),
 campaign = run_active_campaign(env, learner, budget_points=30)
 ```
 
+## MCP server (`agentic_afm/afm_mcp_server.py`)
+
+`AFMController` ties the instrument, detector, safety layer, active learner, literature service and
+lab notebook together. The same code path serves an LLM agent over MCP and the benchmark and
+dashboard in-process. `python -m agentic_afm.afm_mcp_server` starts it over stdio (or
+`--transport streamable-http`). See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) to connect Claude and
+Valency, and for the full tool list and safety envelope.
+
+* **Your six tools:** `get_latest_scan_lines`, `detect_scan_artifact`, `update_scan_params`,
+  `rescan_line_window`, `acquire_point_spectroscopy`, `query_troubleshooting_literature`.
+* **Added:** `scan_next_lines` (the agent drives the raster), `propose_spectroscopy_targets`,
+  `record_literature_reference`, status, notebook and reset tools, and a simulation-only
+  `inject_fault` for demos.
+* **Tip-protection layer:** soft limits clamp, hard limits reject the whole command, and every
+  decision explains the physics. Example: *"50 Hz over 1.28 µm is a tip speed of 128 µm/s, more
+  than 2× what the feedback bandwidth can track…"*.
+* **Fixes are judged on fresh data:** `detect_scan_artifact` only uses lines acquired after the
+  last parameter change. Without this, stale pre-fix lines made the agent keep cutting gains until
+  the loop was too sluggish and the image blurred.
+* **Autonomous lab notebook:** `experiment_log.md` (timestamped, with instrument time) and
+  `metrics.json` are updated on every action. They record diagnoses, safety decisions, parameter
+  changes, rescans with before/after checks, spectroscopy and references.
+* **Valency:** each troubleshooting lookup returns curated physics, remedies and references plus a
+  `valency_query` for the agent's Valency tools. Papers the agent uses are filed with
+  `record_literature_reference`. Optionally the server queries Valency itself (`VALENCY_MCP_URL`).
+
 ## Results so far
 
 From `python scripts/evaluate_components.py`, on frames and samples never used for training
 or tuning:
 
-| Artifact detector | Precision | Recall | F1 | False-positive rate | Event typing | Latency (lines) |
-|---|---|---|---|---|---|---|
-| Threshold baseline | 0.55 | 0.64 | 0.59 | 0.16 | n/a | 3.2 |
-| **GBM (default)** | **0.90** | **0.94** | **0.92** | **0.03** | **100%** | **0.5** |
-| 1-D CNN | 0.88 | 0.90 | 0.89 | 0.04 | 100% | 0.5 |
+Detector test sets: 30 frames with faults at nominal settings (the demo case), and 30 frames with
+scan parameters drawn from the whole safety envelope (what the instrument looks like after an
+agent's remedies).
+
+| Artifact detector | Test set | Precision | Recall | F1 | False-positive rate | Event typing | Latency (lines) |
+|---|---|---|---|---|---|---|---|
+| Threshold baseline | nominal | 0.70 | 0.53 | 0.60 | 0.13 | n/a | 6.1 |
+| **GBM (default)** | nominal | **0.95** | **0.91** | **0.93** | **0.03** | **96%** | **1.4** |
+| 1-D CNN | nominal | 0.92 | 0.93 | 0.93 | 0.05 | 96% | 1.6 |
+| Threshold baseline | wide | 0.56 | 0.56 | 0.56 | 0.19 | n/a | 5.1 |
+| **GBM (default)** | wide | **0.98** | **0.86** | **0.91** | **0.009** | **95%** | 2.6 |
+| 1-D CNN | wide | 0.85 | 0.92 | 0.88 | 0.07 | 95% | 0.8 |
+
+The detector trains on 400 simulated frames spanning the whole safety envelope (~1 min, cached).
+Training only near nominal settings made it flag *every* clean line after a ringing fix (low gains
+look unfamiliar), so this coverage matters.
 
 | Spectroscopy targeting | Defect hit rate | Defects covered | Points |
 |---|---|---|---|
