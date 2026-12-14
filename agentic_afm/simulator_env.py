@@ -548,7 +548,12 @@ class AFMSimulatorEnv:
             if f.kind is FaultType.THERMAL_DRIFT:
                 rate = np.array([f.params.get("vx_px", 0.15), f.params.get("vy_px", 0.05),
                                  f.params.get("vz_nm", 0.05)]) * f.magnitude
-                self._drift_offset += rate * (0.1 if p.drift_correction else 1.0)
+                if p.drift_correction:
+                    # Feature tracking re-registers every line: a bounded residual of
+                    # one line's worth of drift x 10%, not an accumulating offset.
+                    self._drift_offset = rate * 0.1
+                else:
+                    self._drift_offset += rate
         dx, dy, dz = self._drift_offset
 
         cols = np.arange(n_c, dtype=float)

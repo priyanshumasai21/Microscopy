@@ -21,7 +21,8 @@ agentic_afm/
   safety.py              # [done] tip-protection layer (clamp / reject with physics explanations)
   literature.py          # [done] curated AFM troubleshooting knowledge + Valency MCP client
   lab_notebook.py        # [done] experiment_log.md + metrics.json, written live
-  benchmark.py           # [next] 3-way ablation (naive raster / threshold / agentic) + sidpy HDF5 export
+  agent.py               # [done] deterministic closed-loop agent driving the MCP tool layer
+  benchmark.py           # [done] 3-way ablation (naive / threshold / agentic) + sidpy/NSID HDF5 export
 app.py                   # [next] Streamlit judge dashboard
 tests/                   # pytest suite
 scripts/
@@ -38,9 +39,10 @@ docs/
 
 ```bash
 pip install -r requirements.txt
-python -m pytest                      # 111 tests, ~1 min
+python -m pytest                      # full suite, ~2 min
 python scripts/render_fault_gallery.py
 python scripts/evaluate_components.py # held-out metrics (~2 min)
+python -m agentic_afm.benchmark       # ablation: 5 scenarios x 4 methods x 3 seeds (~30 s)
 ```
 
 ```python
@@ -167,7 +169,60 @@ Valency, and for the full tool list and safety envelope.
   `valency_query` for the agent's Valency tools. Papers the agent uses are filed with
   `record_literature_reference`. Optionally the server queries Valency itself (`VALENCY_MCP_URL`).
 
-## Results so far
+## Benchmark (`agentic_afm/benchmark.py`)
+
+`python -m agentic_afm.benchmark` images the same 128×128 sample (1.28 µm) under five scenarios
+(no fault, then tip contamination, thermal drift, parachuting and PID ringing, each starting at
+row 44) with four methods, over three seeds. Each method then spends up to 25 force-curve points.
+
+| Method | What it does |
+|---|---|
+| Naive raster | One pass at nominal settings, no checks; spectroscopy on a 5×5 grid. |
+| Threshold heuristic | A self-calibrated threshold detector. On the first alarm it halves the scan rate (through the safety layer), then rescans flagged rows once at the end. Spectroscopy on the strongest image-residual bumps. |
+| **Agentic closed loop** | `ClosedLoopAgent` (`agent.py`) calls the same `AFMController` tools an LLM gets over MCP. It diagnoses with the ML detector, looks up the literature, applies a safety-gated remedy and verifies it on fresh lines. It rescans flagged rows plus every row taken with superseded settings, then does GP active-learning spectroscopy with early stopping. |
+| Operator full redo (reference) | Naive raster, then an expert who *knows* the fault applies the right fix and re-acquires the whole frame. This is the conventional workflow and the baseline for *time saved*. |
+
+All metrics use simulation ground truth. A line counts as corrupted when it is measurably worse
+than the same row scanned fault-free (the clean-twin criterion the detector is trained on). *Lines
+recovered* is the share of rows the fault corrupts in the naive raster that are clean in the
+method's final image, whether the damage was prevented or rescanned.
+
+Average over the four fault scenarios (3 seeds each):
+
+| Method | Time saved vs. full redo | Lines recovered | Rows still bad | SSIM | PSNR (dB) | Defect-hit rate | Defects probed |
+|---|---|---|---|---|---|---|---|
+| Naive raster | 51.7% | 0% | 66.5 | 0.727 | 23.8 | 1.3% | 2.8% |
+| Threshold heuristic | −24.7% | 21.1% | 68.7 | 0.736 | 27.0 | 20.3% | 42.4% |
+| **Agentic closed loop** | **34.7%** | **99.8%** | **0.2** | **0.957** | **37.7** | **60.8%** | **72.2%** |
+| Operator full redo | 0% | 94.0% | 6.0 | 0.954 | 36.5 | 1.3% | 2.8% |
+
+![benchmark summary](docs/img/benchmark_summary.png)
+
+Per scenario (full table in `outputs/benchmark/summary.md`):
+
+* **Tip contamination, drift and ringing:** the agent matches the redo's image quality in about
+  half the time (43–49% saved). It rescans 3–15 lines; the redo rescans 128.
+* **Parachuting:** no time saved (−0.3%). The remedy halves the scan rate for the rest of the frame,
+  which costs as much as a redo. The image is better, though: 0 bad rows vs. 8, SSIM 0.979 vs. 0.955.
+* **No fault:** the agent changes nothing and rescans nothing. The threshold heuristic raises false
+  alarms, slows down and takes 2.15× as long.
+* **SSIM ceiling:** a clean 128-px scan only reaches SSIM ≈ 0.956 against the true topography
+  (sensor noise and finite loop bandwidth). The agentic runs reach that ceiling.
+
+Outputs in `outputs/benchmark/`:
+
+* `results.json` / `results.csv`: every run.
+* `summary.md` and `benchmark_summary.png`: the tables and the time vs. SSIM chart.
+* `notebooks/<scenario>_seed<k>/`: the agent's lab notebook for each run.
+* `afm_benchmark.h5`: NSID/sidpy HDF5, the pycroscopy standard. Each `Measurement_<k>` is one
+  scenario and holds the ground-truth height, each method's height, error and phase images (spatial
+  dimensions in nm), and its force curves (point × approach/retract × z). Each dataset carries its
+  method's metrics and final scan parameters as metadata. Read one with
+  `pyNSID.io.hdf_utils.read_h5py_dataset(f["Measurement_001/Channel_009/agentic_height/agentic_height"])`.
+
+`--quick` runs one seed at 64 px.
+
+## Component results
 
 From `python scripts/evaluate_components.py`, on frames and samples never used for training
 or tuning:

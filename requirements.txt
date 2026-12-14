@@ -5,10 +5,12 @@ scipy>=1.11
 # Microscopy data model + open-science export (HDF5 via sidpy)
 sidpy>=0.12
 h5py>=3.10
+pyNSID>=0.0.7          # NSID layout used by pycroscopy for the benchmark HDF5
 
 # ML: artifact detector (1D-CNN / autoencoder) and GP active learning
 torch>=2.2
 scikit-learn>=1.4
+threadpoolctl>=3.1          # single-thread streaming inference
 scikit-image>=0.22          # SSIM / PSNR for the benchmark
 
 # Agent tooling: MCP server exposing safety-gated instrument controls

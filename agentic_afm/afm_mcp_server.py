@@ -113,8 +113,29 @@ class AFMController:
     @property
     def detector(self) -> ArtifactDetector:
         if self._detector is None:
-            self._detector = self._detector_factory()
+            thread = getattr(self, "_detector_thread", None)
+            if thread is not None:
+                thread.join()                      # background load still running: wait for it
+            if self._detector is None:
+                self._detector = self._detector_factory()
         return self._detector
+
+    def load_detector_in_background(self) -> None:
+        """Load (or train, ~1 min the first time) the detector without blocking server start-up.
+
+        MCP clients give a server only a few seconds to answer the handshake; tool calls that
+        need the detector simply wait for this thread.
+        """
+        import threading
+
+        if self._detector is not None:
+            return
+
+        def work() -> None:
+            self._detector = self._detector_factory()
+
+        self._detector_thread = threading.Thread(target=work, name="detector-load", daemon=True)
+        self._detector_thread.start()
 
     def _record(self, tool: str, args: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         call = {"tool": tool, "args": args, "t_instrument_s": round(self.env.elapsed_s, 3),
@@ -579,7 +600,7 @@ def main(argv: list[str] | None = None) -> None:
         from agentic_afm.simulator_env import load_dtmicroscope_sample
         env = AFMSimulatorEnv(sample=load_dtmicroscope_sample(args.dtmicroscope_dataset), seed=args.seed)
     controller = AFMController(env=env, n_pixels=args.pixels, seed=args.seed, out_dir=args.out_dir)
-    controller.detector  # train/load before the first tool call (~15 s the first time)
+    controller.load_detector_in_background()
     server = build_server(controller)
     if args.transport == "stdio":
         server.run("stdio")

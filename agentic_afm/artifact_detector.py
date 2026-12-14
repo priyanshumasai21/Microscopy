@@ -509,9 +509,14 @@ class ArtifactDetector:
             raise RuntimeError("detector is not trained: use train_detector() or load()")
         features = np.atleast_2d(features)
         if self.backend == "gbm":
-            probs = np.zeros((features.shape[0], len(CLASSES)))
-            probs[:, self._clf.classes_] = self._clf.predict_proba(features)
-            sev = np.clip(self._reg.predict(features), 0, 1)
+            # Streaming predicts one line at a time: OpenMP threads only add overhead there, and
+            # oversubscribe badly when several simulations share the CPU.
+            from threadpoolctl import threadpool_limits
+
+            with threadpool_limits(1 if features.shape[0] <= 256 else None, user_api="openmp"):
+                probs = np.zeros((features.shape[0], len(CLASSES)))
+                probs[:, self._clf.classes_] = self._clf.predict_proba(features)
+                sev = np.clip(self._reg.predict(features), 0, 1)
             return probs, sev
         torch = _torch()
         with torch.no_grad():
